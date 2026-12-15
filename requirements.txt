@@ -1,4 +1,4 @@
 flask
-reportlab
-openpyxl
 pandas
+openpyxl
+gunicorn

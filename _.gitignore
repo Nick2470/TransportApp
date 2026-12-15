@@ -1,0 +1,9 @@
+# Bedrijfsgegevens horen niet in GitHub
+database.db
+uploads/
+static/uploads/
+data/
+ritten.xlsx
+__pycache__/
+*.pyc
+.env
