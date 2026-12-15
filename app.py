@@ -6,6 +6,7 @@ import time
 import uuid
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 
 import pandas as pd
 from flask import (
@@ -146,6 +147,10 @@ h1{text-align:center;}
 a{color:#0066cc;}
 .stoprij{margin:3px 0;}
 .tijd{color:#555;white-space:nowrap;}
+.chip{background:#eef6ee;color:#2a6b2a;font-size:14px;padding:7px 12px;margin:0 6px 8px 0;border-radius:16px;}
+#sugg{position:absolute;z-index:50;background:white;border:1px solid #ccc;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,.18);display:none;max-height:260px;overflow-y:auto;}
+#sugg div{padding:11px 12px;border-bottom:1px solid #eee;font-size:15px;}
+#sugg div:last-child{border-bottom:none;}
 </style>
 """
 
@@ -198,7 +203,7 @@ FORMULIER = (
   Vertrek depot
   <input type="time" name="vertrek_depot">
   Startadres
-  <input type="text" name="startadres">
+  <input type="text" name="startadres" class="adres" autocomplete="off" placeholder="Straat nr, plaats">
 </div>
 
 <div class="kaart">
@@ -241,6 +246,29 @@ function hernummer(lijstId, label) {
   }
 }
 
+// Knoppen "Zelfde als laadadres N" onder elk losadres
+function laadAdressen() {
+  var velden = document.querySelectorAll('#laad-lijst input[name="laad_adres"]');
+  return Array.prototype.map.call(velden, function (v) { return v.value.trim(); });
+}
+
+function ververKopieKnoppen() {
+  var adressen = laadAdressen();
+  document.querySelectorAll("#los-lijst .kopie").forEach(function (box) {
+    var veld = box.parentNode.querySelector('input[name="los_adres"]');
+    box.innerHTML = "";
+    adressen.forEach(function (adres, i) {
+      if (!adres) { return; }
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "chip";
+      b.textContent = "📋 Zelfde als laadadres " + (i + 1);
+      b.onclick = function () { veld.value = adres; };
+      box.appendChild(b);
+    });
+  });
+}
+
 function voegToe(lijstId, prefix, label) {
   var lijst = document.getElementById(lijstId);
   var stop = document.createElement("div");
@@ -255,7 +283,9 @@ function voegToe(lijstId, prefix, label) {
   var adres = document.createElement("input");
   adres.type = "text";
   adres.name = prefix + "_adres";
-  adres.placeholder = "Adres";
+  adres.className = "adres";
+  adres.placeholder = "Straat nr, plaats";
+  adres.setAttribute("autocomplete", "off");
   rij.appendChild(adres);
 
   // Eerste adres kan niet verwijderd worden; extra adressen wel
@@ -264,10 +294,20 @@ function voegToe(lijstId, prefix, label) {
     weg.type = "button";
     weg.className = "weg";
     weg.textContent = "✕";
-    weg.onclick = function () { stop.remove(); hernummer(lijstId, label); };
+    weg.onclick = function () {
+      stop.remove();
+      hernummer(lijstId, label);
+      ververKopieKnoppen();
+    };
     rij.appendChild(weg);
   }
   stop.appendChild(rij);
+
+  if (prefix === "los") {
+    var kopie = document.createElement("div");
+    kopie.className = "kopie";
+    stop.appendChild(kopie);
+  }
 
   var tijden = document.createElement("div");
   tijden.className = "tijden";
@@ -284,8 +324,86 @@ function voegToe(lijstId, prefix, label) {
 
   lijst.appendChild(stop);
   hernummer(lijstId, label);
+  ververKopieKnoppen();
   if (lijst.children.length > 1) { adres.focus(); }
 }
+
+// Adressuggesties tijdens het typen (OpenStreetMap/Photon, geen account of sleutel nodig)
+var sugg = document.createElement("div");
+sugg.id = "sugg";
+document.body.appendChild(sugg);
+var suggTimer = null;
+var suggAanvraag = 0;
+
+function verbergSugg() {
+  sugg.style.display = "none";
+  sugg.innerHTML = "";
+}
+
+function toonSugg(veld, items) {
+  sugg.innerHTML = "";
+  if (!items.length) { verbergSugg(); return; }
+  items.forEach(function (tekst) {
+    var d = document.createElement("div");
+    d.textContent = tekst;
+    d.addEventListener("pointerdown", function (e) {
+      e.preventDefault();
+      veld.value = tekst;
+      verbergSugg();
+      if (veld.name === "laad_adres") { ververKopieKnoppen(); }
+    });
+    sugg.appendChild(d);
+  });
+  var r = veld.getBoundingClientRect();
+  sugg.style.left = (r.left + window.scrollX) + "px";
+  sugg.style.top = (r.bottom + window.scrollY - 8) + "px";
+  sugg.style.width = r.width + "px";
+  sugg.style.display = "block";
+}
+
+function adresTekst(p) {
+  var delen = [];
+  if (p.name && p.name !== p.street) { delen.push(p.name); }
+  if (p.street) { delen.push(p.street + (p.housenumber ? " " + p.housenumber : "")); }
+  var plaats = [p.postcode, p.city || p.town || p.village || p.county].filter(Boolean).join(" ");
+  if (plaats) { delen.push(plaats); }
+  if (p.country) { delen.push(p.country); }
+  return delen.join(", ");
+}
+
+function zoekAdres(veld) {
+  var q = veld.value.trim();
+  if (q.length < 3) { verbergSugg(); return; }
+  var nr = ++suggAanvraag;
+  fetch("https://photon.komoot.io/api/?limit=6&lat=51.2&lon=5.1&q=" + encodeURIComponent(q))
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      if (nr !== suggAanvraag || document.activeElement !== veld) { return; }
+      var gezien = {};
+      var items = [];
+      (data.features || []).forEach(function (f) {
+        var t = adresTekst(f.properties || {});
+        if (t && !gezien[t]) { gezien[t] = true; items.push(t); }
+      });
+      toonSugg(veld, items);
+    })
+    .catch(function () { /* geen internet of dienst niet bereikbaar: gewoon zelf typen */ });
+}
+
+document.addEventListener("input", function (e) {
+  var t = e.target;
+  if (t.name === "laad_adres") { ververKopieKnoppen(); }
+  if (t.classList && t.classList.contains("adres")) {
+    clearTimeout(suggTimer);
+    suggTimer = setTimeout(function () { zoekAdres(t); }, 350);
+  }
+});
+
+document.addEventListener("focusout", function (e) {
+  if (e.target.classList && e.target.classList.contains("adres")) {
+    setTimeout(verbergSugg, 150);
+  }
+});
 
 voegToe("laad-lijst", "laad", "Laadadres");
 voegToe("los-lijst", "los", "Losadres");
@@ -302,7 +420,7 @@ RITTEN = (
   {% if stops %}
   <div><b>{{ titel }}</b>
     {% for s in stops %}
-    <div class="stoprij">• {{ s.adres or "(geen adres)" }}
+    <div class="stoprij">• {% if s.kaart %}<a href="{{ s.kaart }}" target="_blank" rel="noopener">{{ s.adres }}</a>{% else %}(geen adres){% endif %}
       {% if s.tijd %}<span class="tijd">({{ s.tijd }})</span>{% endif %}</div>
     {% endfor %}
   </div>
@@ -312,6 +430,7 @@ RITTEN = (
 <div class="kaart">
   <b>{{ r.datum }}</b> · {{ r.voertuig }}{% if r.klant %} · {{ r.klant }}{% endif %}
   {% if r.depot %}<div class="klein">🏠 Depot {{ r.depot }}{% if r.duur %} · ⏱️ {{ r.duur }}{% endif %}</div>{% endif %}
+  {% if r.start %}<div class="klein">🏠 Start: <a href="{{ r.start_kaart }}" target="_blank" rel="noopener">{{ r.start }}</a></div>{% endif %}
   {{ stoplijst("📦 Laden", r.laden) }}
   {{ stoplijst("🏁 Lossen", r.lossen) }}
   {% if r.gereden is not none %}<div class="klein">🛣️ {{ r.gereden }} km</div>{% endif %}
@@ -330,6 +449,11 @@ def melding(titel, tekst, link="/", linktekst="← Terug", status=200):
         MELDING, titel=titel, tekst=tekst, link=link, linktekst=linktekst
     )
     return html, status
+
+
+def maps_url(adres):
+    """Link die het adres opent in Google Maps (app op de telefoon)."""
+    return "https://www.google.com/maps/search/?api=1&query=" + quote(adres) if adres else ""
 
 
 def _getal(waarde):
@@ -511,7 +635,11 @@ def ritten():
                 ids,
             ):
                 stops_per_rit.setdefault((s["rit_id"], s["type"]), []).append(
-                    {"adres": s["adres"], "tijd": _tijd_tekst(s["aankomst"], s["vertrek"])}
+                    {
+                        "adres": s["adres"],
+                        "kaart": maps_url(s["adres"]),
+                        "tijd": _tijd_tekst(s["aankomst"], s["vertrek"]),
+                    }
                 )
 
     def oude_stops(tekst, aankomst, vertrek):
@@ -519,7 +647,8 @@ def ritten():
         adressen = [a for a in (tekst or "").split(SCHEIDING) if a]
         tijd = _tijd_tekst(aankomst, vertrek)
         return [
-            {"adres": a, "tijd": tijd if len(adressen) == 1 else ""} for a in adressen
+            {"adres": a, "kaart": maps_url(a), "tijd": tijd if len(adressen) == 1 else ""}
+            for a in adressen
         ]
 
     lijst = []
@@ -540,6 +669,8 @@ def ritten():
                 "voertuig": r["voertuig"],
                 "klant": r["klant"],
                 "depot": depot,
+                "start": r["startadres"],
+                "start_kaart": maps_url(r["startadres"]),
                 "duur": _duur(r["vertrek_depot"], r["aankomst_depot"]),
                 "laden": laden,
                 "lossen": lossen,
@@ -574,6 +705,8 @@ def excel():
         )
     finally:
         conn.close()
+
+    stops_df["google_maps"] = stops_df["adres"].apply(lambda a: maps_url(a) if a else "")
 
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
